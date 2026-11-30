@@ -1,0 +1,1109 @@
+diff --git a/fbdoom/Makefile b/fbdoom/Makefile
+index fb32c7b..4e2c81b 100644
+--- a/fbdoom/Makefile
++++ b/fbdoom/Makefile
+@@ -22,10 +22,19 @@ OBJS+=$(OBJDIR)/i_input_tty.o
+ CC=$(CROSS_COMPILE)gcc  # gcc or g++
+ CFLAGS+=-ggdb3 -Os
+ LDFLAGS+=-Wl,--gc-sections
+-CFLAGS+=-ggdb3 -Wall -DNORMALUNIX -DLINUX -DSNDSERV # -DUSEASM
++CFLAGS+=-ggdb3 -Wall -DNORMALUNIX -DLINUX -DSNDSERV -std=gnu99 # -DUSEASM
+ LIBS+=-lm -lc
+ 
+-ifneq ($(NOSDL),1)
++# liby1 input support (Innioasis Y1). Set LIBY1_DIR to override.
++LIBY1_DIR ?= ../../nugget-y1/liby1
++LIBY1_LIB := $(LIBY1_DIR)/build/liby1.a
++CFLAGS+=-I$(LIBY1_DIR)/include
++LIBS+=$(LIBY1_LIB) -lpthread -lrt
++
++# The framebuffer/liby1 build does not use SDL. Link it only if explicitly
++# requested; Debian images often have libsdl1.2-dev installed, minimal Ubuntu
++# systems do not, and the flag is unnecessary either way.
++ifeq ($(WITHSDL),1)
+ 	LIBS+= -lSDL
+ endif
+ 
+@@ -44,7 +53,11 @@ clean:
+ 	rm -f $(OUTPUT).gdb
+ 	rm -f $(OUTPUT).map
+ 
+-$(OUTPUT):	$(OBJS)
++$(LIBY1_LIB):
++	@echo [Building liby1]
++	$(VB)$(MAKE) -C $(LIBY1_DIR) CROSS_COMPILE=$(CROSS_COMPILE) build/liby1.a
++
++$(OUTPUT):	$(OBJS) $(LIBY1_LIB)
+ 	@echo [Linking $@]
+ 	$(VB)$(CC) $(CFLAGS) $(LDFLAGS) $(OBJS) \
+ 	-o $(OUTPUT) $(LIBS) -Wl,-Map,$(OUTPUT).map
+diff --git a/fbdoom/d_englsh.h b/fbdoom/d_englsh.h
+index cfb0572..b47dd5d 100644
+--- a/fbdoom/d_englsh.h
++++ b/fbdoom/d_englsh.h
+@@ -34,7 +34,7 @@
+ //	M_Menu.C
+ //
+ #define PRESSKEY 	"press a key."
+-#define PRESSYN 	"press y or n."
++#define PRESSYN 	"press SELECT or BACK."
+ #define QUITMSG	"are you sure you want to\nquit this great game?"
+ #define LOADNET 	"you can't do load while in a net game!\n\n"PRESSKEY
+ #define QLOADNET	"you can't quickload during a netgame!\n\n"PRESSKEY
+@@ -60,7 +60,7 @@
+ #define NETEND	"you can't end a netgame!\n\n"PRESSKEY
+ #define ENDGAME	"are you sure you want to end the game?\n\n"PRESSYN
+ 
+-#define DOSY		"(press y to quit to dos.)"
++#define DOSY		"(press SELECT to quit.)"
+ 
+ #define DETAILHI	"High detail"
+ #define DETAILLO	"Low detail"
+diff --git a/fbdoom/i_input_tty.c b/fbdoom/i_input_tty.c
+index 95e1b60..c32dbb2 100644
+--- a/fbdoom/i_input_tty.c
++++ b/fbdoom/i_input_tty.c
+@@ -13,488 +13,481 @@
+ // GNU General Public License for more details.
+ //
+ // DESCRIPTION:
+-//	DOOM keyboard input via linux tty
++//      DOOM input on the Innioasis Y1. The Y1 has no usable Linux VT/tty
++//      keyboard, so instead of reading raw AT scancodes from a console this
++//      driver polls the Y1 click-wheel/buttons through liby1 (evdev) and
++//      translates the Y1_BTN_* mapping into DOOM keyboard events.
++//
++// Controls (in game / in menu):
++//      Click wheel fwd/back  turn right/left / menu down/up
++//      Wheel center (SELECT) fire / confirm
++//      MENU                  move forward
++//      PLAY                  use / confirm
++//      MENU + SELECT         open menu / escape
++//      PLAY + SELECT (hold)  quit DOOM (I_Quit() alone does not exit)
++//      LEFT / RIGHT          strafe / menu left-right
++//      SELECT + LEFT/RIGHT   previous/next weapon
++//      LEFT + RIGHT          run (shift)
++//      Headset MFB           use / confirm
++//      Headset long MFB      pause
+ //
+ 
+-
++#include <stdio.h>
+ #include <stdlib.h>
+-#include <ctype.h>
+-#include <math.h>
+ #include <string.h>
+-#include <unistd.h>
+-#include <fcntl.h>
+-#include <stdio.h>
+-#include <termios.h>
+-#include <sys/ioctl.h>
+-#include <linux/keyboard.h>
+-#include <linux/kd.h>
+ 
++// doomtype.h defines its own 'false'/'true' enum constants, so it must be
++// included before liby1.h, which pulls in <stdbool.h>.
+ #include "config.h"
+-#include "deh_str.h"
+ #include "doomtype.h"
+ #include "doomkeys.h"
+-#include "i_joystick.h"
+-#include "i_system.h"
+-#include "i_swap.h"
++#include "d_event.h"
++#include "doomstat.h"
+ #include "i_timer.h"
+ #include "i_video.h"
+-#include "i_scale.h"
+-#include "m_argv.h"
+-#include "m_config.h"
+-#include "m_misc.h"
+-#include "tables.h"
+-#include "v_video.h"
+-#include "w_wad.h"
+-#include "z_zone.h"
++#include "m_controls.h"
++
++#include "i_input_tty.h"
++
++#include "liby1.h"
+ 
+ int vanilla_keyboard_mapping = 1;
+ 
+-// Is the shift key currently down?
++// Private DOOM key codes for Y1-only actions. These are only compared against
++// key_prevweapon/key_nextweapon in G_Responder() and are never held down.
++#define Y1KEY_PREVWEAPON 0xb0
++#define Y1KEY_NEXTWEAPON 0xb1
+ 
+-static int shiftdown = 0;
++// A wheel tick is a press+release pair. Keep the synthesized key held for a
++// few frames so at least one 35 Hz game tic sees it.
++#define WHEEL_HOLD_MS 160
++#define QUIT_CHORD_MS 2000
++#define MENU_CHORD_MS 120
+ 
+-// Lookup table for mapping AT keycodes to their doom keycode
+-static const char at_to_doom[] =
++enum
+ {
+-    /* 0x00 */ 0x00,
+-    /* 0x01 */ KEY_ESCAPE,
+-    /* 0x02 */ '1',
+-    /* 0x03 */ '2',
+-    /* 0x04 */ '3',
+-    /* 0x05 */ '4',
+-    /* 0x06 */ '5',
+-    /* 0x07 */ '6',
+-    /* 0x08 */ '7',
+-    /* 0x09 */ '8',
+-    /* 0x0a */ '9',
+-    /* 0x0b */ '0',
+-    /* 0x0c */ '-',
+-    /* 0x0d */ '=',
+-    /* 0x0e */ KEY_BACKSPACE,
+-    /* 0x0f */ KEY_TAB,
+-    /* 0x10 */ 'q',
+-    /* 0x11 */ 'w',
+-    /* 0x12 */ 'e',
+-    /* 0x13 */ 'r',
+-    /* 0x14 */ 't',
+-    /* 0x15 */ 'y',
+-    /* 0x16 */ 'u',
+-    /* 0x17 */ 'i',
+-    /* 0x18 */ 'o',
+-    /* 0x19 */ 'p',
+-    /* 0x1a */ '[',
+-    /* 0x1b */ ']',
+-    /* 0x1c */ KEY_ENTER,
+-    /* 0x1d */ KEY_FIRE, /* KEY_RCTRL, */
+-    /* 0x1e */ 'a',
+-    /* 0x1f */ 's',
+-    /* 0x20 */ 'd',
+-    /* 0x21 */ 'f',
+-    /* 0x22 */ 'g',
+-    /* 0x23 */ 'h',
+-    /* 0x24 */ 'j',
+-    /* 0x25 */ 'k',
+-    /* 0x26 */ 'l',
+-    /* 0x27 */ ';',
+-    /* 0x28 */ '\'',
+-    /* 0x29 */ '`',
+-    /* 0x2a */ KEY_RSHIFT,
+-    /* 0x2b */ '\\',
+-    /* 0x2c */ 'z',
+-    /* 0x2d */ 'x',
+-    /* 0x2e */ 'c',
+-    /* 0x2f */ 'v',
+-    /* 0x30 */ 'b',
+-    /* 0x31 */ 'n',
+-    /* 0x32 */ 'm',
+-    /* 0x33 */ ',',
+-    /* 0x34 */ '.',
+-    /* 0x35 */ '/',
+-    /* 0x36 */ KEY_RSHIFT,
+-    /* 0x37 */ KEYP_MULTIPLY,
+-    /* 0x38 */ KEY_LALT,
+-    /* 0x39 */ KEY_USE,
+-    /* 0x3a */ KEY_CAPSLOCK,
+-    /* 0x3b */ KEY_F1,
+-    /* 0x3c */ KEY_F2,
+-    /* 0x3d */ KEY_F3,
+-    /* 0x3e */ KEY_F4,
+-    /* 0x3f */ KEY_F5,
+-    /* 0x40 */ KEY_F6,
+-    /* 0x41 */ KEY_F7,
+-    /* 0x42 */ KEY_F8,
+-    /* 0x43 */ KEY_F9,
+-    /* 0x44 */ KEY_F10,
+-    /* 0x45 */ KEY_NUMLOCK,
+-    /* 0x46 */ 0x0,
+-    /* 0x47 */ 0x0, /* 47 (Keypad-7/Home) */
+-    /* 0x48 */ 0x0, /* 48 (Keypad-8/Up) */
+-    /* 0x49 */ 0x0, /* 49 (Keypad-9/PgUp) */
+-    /* 0x4a */ 0x0, /* 4a (Keypad--) */
+-    /* 0x4b */ 0x0, /* 4b (Keypad-4/Left) */
+-    /* 0x4c */ 0x0, /* 4c (Keypad-5) */
+-    /* 0x4d */ 0x0, /* 4d (Keypad-6/Right) */
+-    /* 0x4e */ 0x0, /* 4e (Keypad-+) */
+-    /* 0x4f */ 0x0, /* 4f (Keypad-1/End) */
+-    /* 0x50 */ 0x0, /* 50 (Keypad-2/Down) */
+-    /* 0x51 */ 0x0, /* 51 (Keypad-3/PgDn) */
+-    /* 0x52 */ 0x0, /* 52 (Keypad-0/Ins) */
+-    /* 0x53 */ 0x0, /* 53 (Keypad-./Del) */
+-    /* 0x54 */ 0x0, /* 54 (Alt-SysRq) on a 84+ key keyboard */
+-    /* 0x55 */ 0x0,
+-    /* 0x56 */ 0x0,
+-    /* 0x57 */ 0x0,
+-    /* 0x58 */ 0x0,
+-    /* 0x59 */ 0x0,
+-    /* 0x5a */ 0x0,
+-    /* 0x5b */ 0x0,
+-    /* 0x5c */ 0x0,
+-    /* 0x5d */ 0x0,
+-    /* 0x5e */ 0x0,
+-    /* 0x5f */ 0x0,
+-    /* 0x60 */ 0x0,
+-    /* 0x61 */ 0x0,
+-    /* 0x62 */ 0x0,
+-    /* 0x63 */ 0x0,
+-    /* 0x64 */ 0x0,
+-    /* 0x65 */ 0x0,
+-    /* 0x66 */ 0x0,
+-    /* 0x67 */ KEY_UPARROW,
+-    /* 0x68 */ 0x0,
+-    /* 0x69 */ KEY_LEFTARROW,
+-    /* 0x6a */ KEY_RIGHTARROW,
+-    /* 0x6b */ 0x0,
+-    /* 0x6c */ KEY_DOWNARROW,
+-    /* 0x6d */ 0x0,
+-    /* 0x6e */ 0x0,
+-    /* 0x6f */ 0x0,
+-    /* 0x70 */ 0x0,
+-    /* 0x71 */ 0x0,
+-    /* 0x72 */ 0x0,
+-    /* 0x73 */ 0x0,
+-    /* 0x74 */ 0x0,
+-    /* 0x75 */ 0x0,
+-    /* 0x76 */ 0x0,
+-    /* 0x77 */ 0x0,
+-    /* 0x78 */ 0x0,
+-    /* 0x79 */ 0x0,
+-    /* 0x7a */ 0x0,
+-    /* 0x7b */ 0x0,
+-    /* 0x7c */ 0x0,
+-    /* 0x7d */ 0x0,
+-    /* 0x7e */ 0x0,
+-    /* 0x7f */ KEY_FIRE, //KEY_RCTRL,
++    Y1IDX_SELECT,
++    Y1IDX_MENU,
++    Y1IDX_LEFT,
++    Y1IDX_RIGHT,
++    Y1IDX_SCROLL_FWD,
++    Y1IDX_SCROLL_BACK,
++    Y1IDX_PLAY,
++    Y1IDX_HEADSET_MFB,
++    Y1IDX_HEADSET_LONG,
++    Y1_NUM_BUTTONS
+ };
+ 
+-// Lookup table for mapping ASCII characters to their equivalent when
+-// shift is pressed on an American layout keyboard:
+-static const char shiftxform[] =
++static const uint32_t y1_button_bits[Y1_NUM_BUTTONS] =
+ {
+-    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+-    11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+-    21, 22, 23, 24, 25, 26, 27, 28, 29, 30,
+-    31, ' ', '!', '"', '#', '$', '%', '&',
+-    '"', // shift-'
+-    '(', ')', '*', '+',
+-    '<', // shift-,
+-    '_', // shift--
+-    '>', // shift-.
+-    '?', // shift-/
+-    ')', // shift-0
+-    '!', // shift-1
+-    '@', // shift-2
+-    '#', // shift-3
+-    '$', // shift-4
+-    '%', // shift-5
+-    '^', // shift-6
+-    '&', // shift-7
+-    '*', // shift-8
+-    '(', // shift-9
+-    ':',
+-    ':', // shift-;
+-    '<',
+-    '+', // shift-=
+-    '>', '?', '@',
+-    'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N',
+-    'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z',
+-    '[', // shift-[
+-    '!', // shift-backslash - OH MY GOD DOES WATCOM SUCK
+-    ']', // shift-]
+-    '"', '_',
+-    '\'', // shift-`
+-    'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N',
+-    'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z',
+-    '{', '|', '}', '~', 127
++    Y1_BTN_SELECT,
++    Y1_BTN_MENU,
++    Y1_BTN_LEFT,
++    Y1_BTN_RIGHT,
++    Y1_BTN_SCROLL_FWD,
++    Y1_BTN_SCROLL_BACK,
++    Y1_BTN_PLAY,
++    Y1_BTN_HEADSET_MFB,
++    Y1_BTN_HEADSET_LONG,
+ };
+ 
+-/* Checks whether or not the given file descriptor is associated
+-   with a local keyboard.
+-   Returns 1 if it is, 0 if not (or if something prevented us from
+-   checking). */
++#define BIT_SELECT Y1_BTN_SELECT
++#define BIT_MENU   Y1_BTN_MENU
++#define BIT_LEFT   Y1_BTN_LEFT
++#define BIT_RIGHT  Y1_BTN_RIGHT
++#define BIT_PLAY   Y1_BTN_PLAY
++
++typedef struct
++{
++    int key;         // DOOM key currently synthesized for this wheel
++    int release_at;  // I_GetTimeMS() value at which to release it, 0 = none
++} wheel_state_t;
++
++static wheel_state_t wheel[2];   // [0] = forward, [1] = back
+ 
+-int tty_is_kbd(int fd)
++static uint32_t held_buttons;    // physical Y1 buttons currently down
++static unsigned char y1_key_down[256];
++static boolean input_initialized = false;
++static boolean was_menu = false;
++static int quit_chord_start;
++static int menu_chord_start;
++static boolean menu_chord_fired;
++
++static int ButtonIndex(uint32_t button)
+ {
+-    int data = 0;
+-
+-    if (ioctl(fd, KDGKBTYPE, &data) != 0)
+-        return 0;
+-
+-    if (data == KB_84) {
+-        printf("84-key keyboard found.\n");
+-        return 1;
+-    } else if (data == KB_101) {
+-        printf("101-key keyboard found.\n");
+-        return 1;
+-    } else {
+-        printf("KDGKBTYPE = 0x%x.\n", data);
+-        return 0;
++    int i;
++
++    for (i = 0; i < Y1_NUM_BUTTONS; ++i)
++    {
++        if (y1_button_bits[i] == button)
++            return i;
+     }
+-}
+ 
+-static int old_mode = -1;
+-static struct termios old_term;
+-static int kb = -1; /* keyboard file descriptor */
++    return -1;
++}
+ 
+-void kbd_shutdown(void)
++static void PostKey(int key, boolean pressed, int typed)
+ {
+-    /* Shut down nicely. */
++    event_t event;
+ 
+-    printf("Cleaning up.\n");
+-    fflush(stdout);
++    memset(&event, 0, sizeof(event));
++    event.type = pressed ? ev_keydown : ev_keyup;
++    event.data1 = key;
++    event.data2 = pressed ? typed : 0;
+ 
+-    printf("Exiting normally.\n");
+-    if (old_mode != -1) {
+-        ioctl(kb, KDSKBMODE, old_mode);
+-        tcsetattr(kb, 0, &old_term);
+-    }
++    D_PostEvent(&event);
++}
+ 
+-    if (kb > 3)
+-        close(kb);
++// Post a key transition, but only if it actually changes state. liby1 can
++// emit EV_KEY repeat events for the physical buttons.
++static void SetKey(int key, boolean pressed, int typed)
++{
++    if (key < 0 || key >= 256)
++        return;
+ 
+-    exit(0);
++    if ((y1_key_down[key] != 0) == (pressed != false))
++        return;
++
++    y1_key_down[key] = pressed ? 1 : 0;
++    PostKey(key, pressed, typed);
+ }
+ 
+-static int kbd_init(void)
++static void ReleaseAllKeys(void)
+ {
+-    struct termios new_term;
+-    char *files_to_try[] = {"/dev/tty", "/dev/tty0", "/dev/console", NULL};
+     int i;
+-    int flags;
+-    int found = 0;
+-
+-    /* First we need to find a file descriptor that represents the
+-       system's keyboard. This should be /dev/tty, /dev/console,
+-       stdin, stdout, or stderr. We'll try them in that order.
+-       If none are acceptable, we're probably not being run
+-       from a VT. */
+-    for (i = 0; files_to_try[i] != NULL; i++) {
+-        /* Try to open the file. */
+-        kb = open(files_to_try[i], O_RDONLY);
+-        if (kb < 0) continue;
+-        /* See if this is valid for our purposes. */
+-        if (tty_is_kbd(kb)) {
+-            printf("Using keyboard on %s.\n", files_to_try[i]);
+-            found = 1;
+-            break;
+-        }
+-        close(kb);
+-    }
+ 
+-    /* If those didn't work, not all is lost. We can try the
+-       3 standard file descriptors, in hopes that one of them
+-       might point to a console. This is not especially likely. */
+-    if (files_to_try[i] == NULL) {
+-        for (kb = 0; kb < 3; kb++) {
+-            if (tty_is_kbd(i)) {
+-                found = 1;
+-                break;
+-            }
++    for (i = 0; i < 256; ++i)
++    {
++        if (y1_key_down[i])
++        {
++            y1_key_down[i] = 0;
++            PostKey(i, false, 0);
+         }
+     }
+ 
+-    if (!found) {
+-        printf("Unable to find a file descriptor associated with "\
+-                "the keyboard.\n" \
+-                "Perhaps you're not using a virtual terminal?\n");
+-        return 1;
+-    }
+-
+-    /* Find the keyboard's mode so we can restore it later. */
+-    if (ioctl(kb, KDGKBMODE, &old_mode) != 0) {
+-        printf("Unable to query keyboard mode.\n");
+-        kbd_shutdown();
+-    }
++    wheel[0].release_at = 0;
++    wheel[1].release_at = 0;
++}
+ 
+-    /* Adjust the terminal's settings. In particular, disable
+-       echoing, signal generation, and line buffering. Any of
+-       these could cause trouble. Save the old settings first. */
+-    if (tcgetattr(kb, &old_term) != 0) {
+-        printf("Unable to query terminal settings.\n");
+-        kbd_shutdown();
+-    }
++// One-shot key press, used for actions that DOOM reads on ev_keydown only
++// (weapon cycling happens before the gamekeydown[] array is updated).
++static void TapKey(int key)
++{
++    PostKey(key, true, key);
++    PostKey(key, false, 0);
++}
+ 
+-    new_term = old_term;
+-    new_term.c_iflag = 0;
+-    new_term.c_lflag &= ~(ECHO | ICANON | ISIG);
++static boolean MenuChordActive(void);
+ 
+-    /* TCSAFLUSH discards unread input before making the change.
+-       A good idea. */
+-    if (tcsetattr(kb, TCSAFLUSH, &new_term) != 0) {
+-        printf("Unable to change terminal settings.\n");
+-    }
+-    
+-    /* Put the keyboard in mediumraw mode. */
+-    if (ioctl(kb, KDSKBMODE, K_MEDIUMRAW) != 0) {
+-        printf("Unable to set mediumraw mode.\n");
+-        kbd_shutdown();
++static int ButtonKey(int idx, boolean in_menu)
++{
++    switch (idx)
++    {
++        case Y1IDX_SELECT:
++            return in_menu ? KEY_ENTER : KEY_FIRE;
++
++        case Y1IDX_MENU:
++            // MENU is move-forward on the Y1 top D-pad button. MENU+SELECT is
++            // handled as an escape/menu chord separately.
++            if (MenuChordActive())
++                return 0;
++            return KEY_UPARROW;
++
++        case Y1IDX_LEFT:
++            // With SELECT held, LEFT/RIGHT cycle weapons instead of strafing.
++            if (!in_menu && (held_buttons & BIT_SELECT) && !MenuChordActive())
++                return 0;
++            return in_menu ? KEY_LEFTARROW : KEY_STRAFE_L;
++
++        case Y1IDX_RIGHT:
++            if (!in_menu && (held_buttons & BIT_SELECT) && !MenuChordActive())
++                return 0;
++            return in_menu ? KEY_RIGHTARROW : KEY_STRAFE_R;
++
++        case Y1IDX_PLAY:
++            return in_menu ? KEY_ENTER : KEY_USE;
++
++        case Y1IDX_HEADSET_MFB:
++            return in_menu ? KEY_ENTER : KEY_USE;
++
++        case Y1IDX_HEADSET_LONG:
++            return KEY_PAUSE;
++
++        default:
++            return 0;
+     }
++}
++
++static boolean QuitChordActive(void)
++{
++    static const uint32_t chord = BIT_PLAY | BIT_SELECT;
+ 
+-    /* Put in non-blocking mode */
+-    flags = fcntl(kb, F_GETFL, 0);
+-    fcntl(kb, F_SETFL, flags | O_NONBLOCK);
++    return (held_buttons & chord) == chord;
++}
+ 
+-    printf("Ready to read keycodes. Press Backspace to exit.\n");
++static boolean MenuChordActive(void)
++{
++    static const uint32_t chord = BIT_MENU | BIT_SELECT;
+ 
+-    return 0;
++    return (held_buttons & chord) == chord;
+ }
+ 
+-int kbd_read(int *pressed, unsigned char *key)
++// Recompute which DOOM keys should be down from the currently held Y1
++// buttons. This keeps ev_keydown/ev_keyup pairs balanced.
++static void UpdateHeldKeys(boolean in_menu)
+ {
+-    unsigned char data;
++    boolean want[256];
++    int i;
++
++    memset(want, 0, sizeof(want));
+ 
+-    if (read(kb, &data, 1) < 1) {
+-        return 0;
++    // Chords must not also move/fire/confirm.
++    if (QuitChordActive() || MenuChordActive())
++    {
++        for (i = 0; i < 256; ++i)
++            SetKey(i, false, 0);
++        return;
+     }
+ 
+-    *pressed = (data & 0x80) == 0x80;
+-    *key = data & 0x7F;
++    for (i = 0; i < Y1_NUM_BUTTONS; ++i)
++    {
++        int key;
++
++        if (!(held_buttons & y1_button_bits[i]))
++            continue;
+ 
+-    /* Print the keycode. The top bit is the pressed/released
+-       flag, and the lower seven are the keycode. */
+-    //printf("%s: 0x%2X (%i)\n", *pressed ? "Released" : " Pressed", (unsigned int)*key, (unsigned int)*key);
++        key = ButtonKey(i, in_menu);
++        if (key > 0 && key < 256)
++            want[key] = true;
++    }
++
++    // Holding both side buttons is the Y1 "run" modifier. The two strafe
++    // directions cancel each other out, so this is safe in game.
++    if (!in_menu && !(held_buttons & BIT_SELECT)
++        && (held_buttons & BIT_LEFT) && (held_buttons & BIT_RIGHT))
++    {
++        want[KEY_RSHIFT] = true;
++    }
+ 
+-    return 1;
++    for (i = 0; i < 256; ++i)
++        SetKey(i, want[i], i);
+ }
+ 
+-static unsigned char TranslateKey(unsigned char key)
++static void CheckWheelReleases(void)
+ {
+-    if (key < sizeof(at_to_doom))
+-        return at_to_doom[key];
+-    else
+-        return 0x0;
++    int now = I_GetTimeMS();
++    int i;
+ 
+-    //default:
+-    //  return tolower(key);
++    for (i = 0; i < 2; ++i)
++    {
++        if (wheel[i].release_at != 0
++            && (int)(now - wheel[i].release_at) >= 0)
++        {
++            SetKey(wheel[i].key, false, 0);
++            wheel[i].release_at = 0;
++        }
++    }
+ }
+ 
+-// Get the equivalent ASCII (Unicode?) character for a keypress.
+-
+-static unsigned char GetTypedChar(unsigned char key)
++static void WheelTick(int idx, boolean in_menu)
+ {
+-    key = TranslateKey(key);
++    int key;
++    int now;
++
++    if (in_menu)
++        key = (idx == 0) ? KEY_DOWNARROW : KEY_UPARROW;
++    else
++        key = (idx == 0) ? KEY_RIGHTARROW : KEY_LEFTARROW;
++
++    now = I_GetTimeMS();
+ 
+-    // Is shift held down?  If so, perform a translation.
++    // Rapid reverse ticks should not leave the previous direction stuck.
++    if (wheel[idx].release_at != 0 && wheel[idx].key != key)
++        SetKey(wheel[idx].key, false, 0);
+ 
+-    if (shiftdown > 0)
++    SetKey(key, true, key);
++    wheel[idx].key = key;
++    wheel[idx].release_at = now + WHEEL_HOLD_MS;
++}
++
++static void CheckQuitChord(void)
++{
++    int now;
++
++    if (!QuitChordActive())
+     {
+-        if (key >= 0 && key < arrlen(shiftxform))
+-        {
+-            key = shiftxform[key];
+-        }
+-        else
+-        {
+-            key = 0;
+-        }
++        quit_chord_start = 0;
++        return;
+     }
+ 
+-    return key;
++    now = I_GetTimeMS();
++    if (quit_chord_start == 0)
++    {
++        quit_chord_start = now;
++    }
++    else if (now - quit_chord_start >= QUIT_CHORD_MS)
++    {
++        kbd_shutdown();
++    }
+ }
+ 
+-static void UpdateShiftStatus(int pressed, unsigned char key)
++static void CheckMenuChord(void)
+ {
+-    int change;
++    int now;
+ 
+-    if (pressed) {
+-        change = 1;
+-    } else {
+-        change = -1;
++    if (!MenuChordActive())
++    {
++        menu_chord_start = 0;
++        menu_chord_fired = false;
++        return;
+     }
+ 
+-    if (key == 0x2a || key == 0x36) {
+-        shiftdown += change;
++    now = I_GetTimeMS();
++    if (menu_chord_start == 0)
++    {
++        menu_chord_start = now;
++    }
++    else if (!menu_chord_fired && (now - menu_chord_start) >= MENU_CHORD_MS)
++    {
++        // Release any normal keys (forward/fire) before synthesizing Escape.
++        UpdateHeldKeys(menuactive ? true : false);
++        TapKey(KEY_ESCAPE);
++        menu_chord_fired = true;
+     }
+ }
+ 
++// Called by the DOOM menu's quit confirmation (m_menu.c), and by the
++// MENU+SELECT escape chord. I_Quit() in this fbdev build only runs exit
++// handlers, so an explicit exit(0) is still needed.
++void kbd_shutdown(void)
++{
++    ReleaseAllKeys();
++    y1_input_close();
++    exit(0);
++}
++
++// Dedicated, fixed Y1 bindings. These are installed after the config file is
++// loaded; there is no keyboard on the device to rebind them with.
++static void InstallBindings(void)
++{
++    key_right = KEY_RIGHTARROW;
++    key_left = KEY_LEFTARROW;
++    key_up = KEY_UPARROW;
++    key_down = KEY_DOWNARROW;
++    key_strafeleft = KEY_STRAFE_L;
++    key_straferight = KEY_STRAFE_R;
++    key_fire = KEY_FIRE;
++    key_use = KEY_USE;
++    key_speed = KEY_RSHIFT;
++    key_pause = KEY_PAUSE;
++
++    key_prevweapon = Y1KEY_PREVWEAPON;
++    key_nextweapon = Y1KEY_NEXTWEAPON;
++
++    key_menu_activate = KEY_ESCAPE;
++    key_menu_up = KEY_UPARROW;
++    key_menu_down = KEY_DOWNARROW;
++    key_menu_left = KEY_LEFTARROW;
++    key_menu_right = KEY_RIGHTARROW;
++    key_menu_back = KEY_ESCAPE;
++    key_menu_forward = KEY_ENTER;
++    key_menu_confirm = KEY_ENTER;
++}
+ 
+ void I_GetEvent(void)
+ {
+-    event_t event;
+-    int pressed;
+-    unsigned char key;
++    struct y1_input_event ev;
++    boolean in_menu;
++
++    if (!input_initialized)
++        return;
++
++    in_menu = menuactive ? true : false;
+ 
+-    // put event-grabbing stuff in here
+-    
+-    while (kbd_read(&pressed, &key))
++    CheckWheelReleases();
++
++    // A button held while the menu opens must not be interpreted in both
++    // contexts (e.g. PLAY = forward in game, confirm in the menu).
++    if (in_menu != was_menu)
+     {
+-        if (key == 0x0E) {
+-            kbd_shutdown();
+-            I_Quit();
+-        }
++        ReleaseAllKeys();
++        held_buttons = 0;
++        menu_chord_start = 0;
++        menu_chord_fired = false;
++        was_menu = in_menu;
++    }
++
++    CheckMenuChord();
++    CheckQuitChord();
++
++    while (y1_input_poll(&ev, 0) > 0)
++    {
++        int idx = ButtonIndex(ev.button);
++        uint32_t bit;
++        boolean pressed;
++
++        if (idx < 0)
++            continue; // Y1_BTN_NONE / unrelated EV_KEY event
+ 
+-        UpdateShiftStatus(pressed, key);
++        bit = y1_button_bits[idx];
++        pressed = ev.value != 0;
+ 
+-        // process event
+-        
+-        if (!pressed)
++        if (idx == Y1IDX_SCROLL_FWD || idx == Y1IDX_SCROLL_BACK)
+         {
+-            // data1 has the key pressed, data2 has the character
+-            // (shift-translated, etc)
+-            event.type = ev_keydown;
+-            event.data1 = TranslateKey(key);
+-            event.data2 = GetTypedChar(key);
+-
+-            if (event.data1 != 0)
+-            {
+-                D_PostEvent(&event);
+-            }
++            // Wheel ticks come as press+release pairs; ignore the release
++            // and release the synthesized direction key on a short timer.
++            if (pressed)
++                WheelTick(idx == Y1IDX_SCROLL_FWD ? 0 : 1, in_menu);
++            continue;
+         }
++
++        if (pressed)
++            held_buttons |= bit;
+         else
++            held_buttons &= ~bit;
++
++        if (pressed && (idx == Y1IDX_LEFT || idx == Y1IDX_RIGHT)
++            && (held_buttons & BIT_SELECT))
+         {
+-            event.type = ev_keyup;
+-            event.data1 = TranslateKey(key);
+-
+-            // data2 is just initialized to zero for ev_keyup.
+-            // For ev_keydown it's the shifted Unicode character
+-            // that was typed, but if something wants to detect
+-            // key releases it should do so based on data1
+-            // (key ID), not the printable char.
+-
+-            event.data2 = 0;
+-
+-            if (event.data1 != 0)
+-            {
+-                D_PostEvent(&event);
+-            }
+-            break;
++            TapKey(idx == Y1IDX_LEFT ? key_prevweapon : key_nextweapon);
++        }
++        else if (!pressed && idx == Y1IDX_SELECT)
++        {
++            // Do not start strafing if LEFT/RIGHT were used for weapon cycling.
++            held_buttons &= ~(BIT_LEFT | BIT_RIGHT);
+         }
+-    }
+-
+ 
+-                /*
+-            case SDL_MOUSEMOTION:
+-                event.type = ev_mouse;
+-                event.data1 = mouse_button_state;
+-                event.data2 = AccelerateMouse(sdlevent.motion.xrel);
+-                event.data3 = -AccelerateMouse(sdlevent.motion.yrel);
+-                D_PostEvent(&event);
+-                break;
+-                */
++        UpdateHeldKeys(in_menu);
++        CheckMenuChord();
++        CheckQuitChord();
++    }
+ }
+ 
+ void I_InitInput(void)
+ {
+-    kbd_init();
++    if (input_initialized)
++        return;
+ 
+-    //UpdateFocus();
+-}
++    InstallBindings();
++
++    if (atexit(y1_input_close) != 0)
++        fprintf(stderr, "I_InitInput: could not register input cleanup\n");
++
++    if (y1_input_init() < 0)
++    {
++        fprintf(stderr, "I_InitInput: no Y1 /dev/input/event* devices found; "
++                        "input will be unavailable\n");
++    }
+ 
++    y1_input_set_touch_scanning(true);
++    y1_cpu_set_mode(Y1_CPU_MODE_TURBO);
++
++    memset(y1_key_down, 0, sizeof(y1_key_down));
++    memset(wheel, 0, sizeof(wheel));
++    held_buttons = 0;
++    quit_chord_start = 0;
++    menu_chord_start = 0;
++    menu_chord_fired = false;
++    was_menu = menuactive ? true : false;
++    input_initialized = true;
++}
+diff --git a/fbdoom/i_video_fbdev.c b/fbdoom/i_video_fbdev.c
+index c6e5925..e7c49d1 100644
+--- a/fbdoom/i_video_fbdev.c
++++ b/fbdoom/i_video_fbdev.c
+@@ -38,6 +38,7 @@ rcsid[] = "$Id: i_x.c,v 1.6 1997/02/03 22:45:10 b1 Exp $";
+ 
+ #include <stdbool.h>
+ #include <stdlib.h>
++#include <string.h>
+ #include <unistd.h>
+ #include <fcntl.h>
+ 
+@@ -48,6 +49,8 @@ rcsid[] = "$Id: i_x.c,v 1.6 1997/02/03 22:45:10 b1 Exp $";
+ #include <linux/fb.h>
+ #include <sys/ioctl.h>
+ 
++#include "liby1.h"
++
+ //#define CMAP256
+ 
+ struct fb_var_screeninfo fb = {};
+@@ -68,6 +71,9 @@ static struct color colors[256];
+ byte *I_VideoBuffer = NULL;
+ byte *I_VideoBuffer_FB = NULL;
+ 
++static uint16_t rgb565_320x240[Y1_CLASSIC_WIDTH * Y1_CLASSIC_HEIGHT];
++static boolean use_y1_scaler = false;
++
+ /* framebuffer file descriptor */
+ int fd_fb = 0;
+ 
+@@ -162,40 +168,62 @@ void I_InitGraphics (void)
+ {
+     int i;
+ 
+-    /* Open fbdev file descriptor */
+-    fd_fb = open("/dev/fb0", O_RDWR);
+-    if (fd_fb < 0)
++    memset(rgb565_320x240, 0, sizeof(rgb565_320x240));
++
++    /* Prefer liby1 framebuffer on Y1: it provides 320x240->480x360 area
++     * scaling (full-screen on the 480x360 panel) and MTK display init. */
++    if (y1_fb_init() == 0 && y1_fb_is_ready())
+     {
+-        printf("Could not open /dev/fb0");
+-        exit(-1);
++        use_y1_scaler = true;
++        fb.xres = y1_fb_width();
++        fb.yres = y1_fb_height();
++        fb.xres_virtual = fb.xres;
++        fb.yres_virtual = fb.yres;
++        fb.bits_per_pixel = y1_fb_bpp();
++        fb.red.length = 8; fb.red.offset = 16;
++        fb.green.length = 8; fb.green.offset = 8;
++        fb.blue.length = 8; fb.blue.offset = 0;
++        fb.transp.length = 8; fb.transp.offset = 24;
++        fb_scaling = 1;
++        printf("I_InitGraphics: using liby1 320x240->%dx%d scaler\n",
++               fb.xres, fb.yres);
+     }
++    else
++    {
++        /* Open fbdev file descriptor */
++        fd_fb = open("/dev/fb0", O_RDWR);
++        if (fd_fb < 0)
++        {
++            printf("Could not open /dev/fb0");
++            exit(-1);
++        }
+ 
+-    /* fetch framebuffer info */
+-    ioctl(fd_fb, FBIOGET_VSCREENINFO, &fb);
+-    /* change params if needed */
+-    //ioctl(fd_fb, FBIOPUT_VSCREENINFO, &fb);
+-    printf("I_InitGraphics: framebuffer: x_res: %d, y_res: %d, x_virtual: %d, y_virtual: %d, bpp: %d, grayscale: %d\n",
+-            fb.xres, fb.yres, fb.xres_virtual, fb.yres_virtual, fb.bits_per_pixel, fb.grayscale);
+-
+-    printf("I_InitGraphics: framebuffer: RGBA: %d%d%d%d, red_off: %d, green_off: %d, blue_off: %d, transp_off: %d\n",
+-            fb.red.length, fb.green.length, fb.blue.length, fb.transp.length, fb.red.offset, fb.green.offset, fb.blue.offset, fb.transp.offset);
+-
+-    printf("I_InitGraphics: DOOM screen size: w x h: %d x %d\n", SCREENWIDTH, SCREENHEIGHT);
+-
+-
+-    i = M_CheckParmWithArgs("-scaling", 1);
+-    if (i > 0) {
+-        i = atoi(myargv[i + 1]);
+-        fb_scaling = i;
+-        printf("I_InitGraphics: Scaling factor: %d\n", fb_scaling);
+-    } else {
+-        fb_scaling = fb.xres / SCREENWIDTH;
+-        if (fb.yres / SCREENHEIGHT < fb_scaling)
+-            fb_scaling = fb.yres / SCREENHEIGHT;
+-        printf("I_InitGraphics: Auto-scaling factor: %d\n", fb_scaling);
++        /* fetch framebuffer info */
++        ioctl(fd_fb, FBIOGET_VSCREENINFO, &fb);
++        /* change params if needed */
++        //ioctl(fd_fb, FBIOPUT_VSCREENINFO, &fb);
++        printf("I_InitGraphics: framebuffer: x_res: %d, y_res: %d, x_virtual: %d, y_virtual: %d, bpp: %d, grayscale: %d\n",
++                fb.xres, fb.yres, fb.xres_virtual, fb.yres_virtual, fb.bits_per_pixel, fb.grayscale);
++
++        printf("I_InitGraphics: framebuffer: RGBA: %d%d%d%d, red_off: %d, green_off: %d, blue_off: %d, transp_off: %d\n",
++                fb.red.length, fb.green.length, fb.blue.length, fb.transp.length, fb.red.offset, fb.green.offset, fb.blue.offset, fb.transp.offset);
++
++        printf("I_InitGraphics: DOOM screen size: w x h: %d x %d\n", SCREENWIDTH, SCREENHEIGHT);
++
++
++        i = M_CheckParmWithArgs("-scaling", 1);
++        if (i > 0) {
++            i = atoi(myargv[i + 1]);
++            fb_scaling = i;
++            printf("I_InitGraphics: Scaling factor: %d\n", fb_scaling);
++        } else {
++            fb_scaling = fb.xres / SCREENWIDTH;
++            if (fb.yres / SCREENHEIGHT < fb_scaling)
++                fb_scaling = fb.yres / SCREENHEIGHT;
++            printf("I_InitGraphics: Auto-scaling factor: %d\n", fb_scaling);
++        }
+     }
+ 
+-
+     /* Allocate screen to draw to */
+ 	I_VideoBuffer = (byte*)Z_Malloc (SCREENWIDTH * SCREENHEIGHT, PU_STATIC, NULL);  // For DOOM to draw on
+ 	I_VideoBuffer_FB = (byte*)malloc(fb.xres * fb.yres * (fb.bits_per_pixel/8));     // For a single write() syscall to fbdev
+@@ -210,6 +238,10 @@ void I_ShutdownGraphics (void)
+ {
+ 	Z_Free (I_VideoBuffer);
+ 	free(I_VideoBuffer_FB);
++    if (use_y1_scaler)
++        y1_fb_close();
++    else if (fd_fb > 0)
++        close(fd_fb);
+ }
+ 
+ void I_StartFrame (void)
+@@ -406,6 +438,36 @@ void I_FinishUpdate (void)
+     int x_offset, y_offset, x_offset_end;
+     unsigned char *line_in, *line_out;
+ 
++    if (use_y1_scaler)
++    {
++        /* DOOM renders 320x200; liby1 classic scaler expects 320x240.
++         * Center vertically with 20-line black padding top/bottom. */
++        const int pad_y = (Y1_CLASSIC_HEIGHT - SCREENHEIGHT) / 2;
++        uint16_t *dst;
++
++        memset(rgb565_320x240, 0, sizeof(rgb565_320x240));
++
++        line_in = (unsigned char *) I_VideoBuffer;
++        dst = rgb565_320x240 + pad_y * Y1_CLASSIC_WIDTH;
++        for (y = 0; y < SCREENHEIGHT; y++)
++        {
++            int x;
++            for (x = 0; x < SCREENWIDTH; x++)
++            {
++                struct color c = colors[*line_in++];
++                dst[x] = (uint16_t)(((c.r & 0xF8) << 8)
++                                  | ((c.g & 0xFC) << 3)
++                                  | (c.b >> 3));
++            }
++            dst += Y1_CLASSIC_WIDTH;
++        }
++
++        y1_fb_blit_rgb565_classic_scaled(rgb565_320x240, Y1_CLASSIC_WIDTH,
++                                         0, 0, Y1_CLASSIC_WIDTH, Y1_CLASSIC_HEIGHT,
++                                         NULL, NULL);
++        return;
++    }
++
+     /* Offsets in case FB is bigger than DOOM */
+     /* 600 = fb heigt, 200 screenheight */
+     /* 600 = fb heigt, 200 screenheight */
