@@ -12,8 +12,8 @@ clean:
 
 nugget-y1:
 	rm -rf nugget-y1
-	git clone https://github.com/norocoral/nugget-y1 fbdoom/nugget-y1
-	cd fbdoom/nugget-y1 && git checkout 270317b97da1f715ed70e7e8bc34e9feb57e355c
+	git clone https://github.com/norocoral/nugget-y1 nugget-y1
+	cd nugget-y1 && git checkout 270317b97da1f715ed70e7e8bc34e9feb57e355c
 
 fbdoom: fbdoom_y1.patch nugget-y1
 	rm -rf fbdoom
